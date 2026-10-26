@@ -9,15 +9,18 @@
 #include <sstream>
 #include <sys/file.h>
 #include <unistd.h>
+#include <inttypes.h>
+#include <algorithm>
+#include <cstring>
 
 // Version and build information
-#define MXL_PLUGIN_VERSION "0.0.1-alpha"
+#define MXL_PLUGIN_VERSION "0.0.2-alpha"
 #define MXL_BUILD_ID __DATE__ "_" __TIME__
 #define MXL_BUILD_TIMESTAMP __DATE__ " " __TIME__
 
 // MXL flow directory constants (from PathUtils.hpp)
 constexpr auto const FLOW_DIRECTORY_NAME_SUFFIX = ".mxl-flow";
-constexpr auto const FLOW_DESCRIPTOR_FILE_NAME = ".json";
+constexpr auto const FLOW_DESCRIPTOR_FILE_NAME = "flow_def.json";
 
 // Simple JSON parser for flow descriptor
 class SimpleJsonParser {
@@ -71,6 +74,7 @@ mxl_source_data::mxl_source_data()
     , thread_active(false)
     , frame_data(nullptr)
     , frame_size(0)
+    , audio_buffer(nullptr)
     , width(0)
     , height(0)
     , format(VIDEO_FORMAT_NONE)
@@ -93,6 +97,11 @@ mxl_source_data::~mxl_source_data()
 bool mxl_source_data::initialize_mxl()
 {
     cleanup_mxl();
+    {
+        std::lock_guard<std::mutex> lock(status_mutex);
+        status_message.clear();
+    }
+    short_grain_logged = false;
     
     // Log version information
     blog(LOG_INFO, "MXL Source Plugin v%s [ID: %s] initializing flow %s", 
@@ -126,13 +135,13 @@ bool mxl_source_data::initialize_mxl()
         return false;
     }
     
-    // Check if this is a video flow
-    if (flow_info.common.format != MXL_DATA_FORMAT_VIDEO) {
-        blog(LOG_ERROR, "MXL Source: Flow is not a video flow (format: %d)", flow_info.common.format);
+    // Data flows is not supported
+    if (flow_info.config.common.format == MXL_DATA_FORMAT_DATA) {
+        blog(LOG_ERROR, "MXL Source: Data flows is not supported");
         return false;
     }
-    
-    // Read flow descriptor to get video-specific information
+
+    // Read flow descriptor to get flow-specific information
     std::string descriptor_path = domain_path + "/" + flow_id + FLOW_DIRECTORY_NAME_SUFFIX + "/" + FLOW_DESCRIPTOR_FILE_NAME;
     std::ifstream descriptor_file(descriptor_path);
     if (!descriptor_file.is_open()) {
@@ -144,12 +153,53 @@ bool mxl_source_data::initialize_mxl()
                                std::istreambuf_iterator<char>());
     descriptor_file.close();
     
-    SimpleJsonParser parser(flow_descriptor);
+    // Initialize audio
+    if (flow_info.config.common.format == MXL_DATA_FORMAT_AUDIO) {
+        if (! initialize_audio(flow_descriptor)) {
+            return false;
+        }
+        // Start capture thread
+        thread_active = true;
+        capture_thread = std::thread(&mxl_source_data::capture_loop_audio, this);
+        return true;
+    }
+
+    // Initialize video
+    if (flow_info.config.common.format == MXL_DATA_FORMAT_VIDEO) {
+        if (! initialize_video(flow_descriptor)) {
+            return false;
+        }
+        // Start capture thread
+        thread_active = true;
+        capture_thread = std::thread(&mxl_source_data::capture_loop_video, this);
+    }
     
+    return true;
+}
+
+bool mxl_source_data::initialize_video(std::string& flow_descriptor) 
+{
+    SimpleJsonParser parser(flow_descriptor);
     // Parse video information
     width = static_cast<uint32_t>(parser.getNumber("frame_width"));
     height = static_cast<uint32_t>(parser.getNumber("frame_height"));
     std::string media_type = parser.getString("media_type");
+
+    // Progressive only. MXL keeps an interlaced flow as one field per grain (height / 2 lines at
+    // twice the declared rate); reading such a grain as a whole frame reads past its end.
+    std::string interlace_mode = parser.getString("interlace_mode");
+    if (!interlace_mode.empty() && interlace_mode != "progressive") {
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            status_message = "Flow not shown: it is " + interlace_mode + "; only progressive video flows are supported";
+        }
+        blog(LOG_ERROR, "MXL Source: Refusing flow %s: interlace_mode is %s; only progressive video flows are supported",
+             flow_id.c_str(), interlace_mode.c_str());
+        width = 0;
+        height = 0;
+        obs_source_output_video(source, nullptr);
+        return false;
+    }
     
     if (width == 0 || height == 0) {
         blog(LOG_ERROR, "MXL Source: Invalid video dimensions: %dx%d", width, height);
@@ -157,9 +207,9 @@ bool mxl_source_data::initialize_mxl()
     }
     
     // Calculate frame interval from grain rate
-    if (flow_info.discrete.grainRate.numerator > 0) {
-        frame_interval_ns = (1000000000ULL * flow_info.discrete.grainRate.denominator) / 
-                           flow_info.discrete.grainRate.numerator;
+    if (flow_info.config.common.grainRate.numerator > 0) {
+        frame_interval_ns = (1000000000ULL * flow_info.config.common.grainRate.denominator) / 
+                           flow_info.config.common.grainRate.numerator;
     }
     
     // Determine video format based on media type
@@ -167,7 +217,7 @@ bool mxl_source_data::initialize_mxl()
     
     blog(LOG_INFO, "MXL Source: Initialized video flow %dx%d, format: %s, fps: %.2f", 
          width, height, media_type.c_str(), 
-         (double)flow_info.discrete.grainRate.numerator / flow_info.discrete.grainRate.denominator);
+         (double)flow_info.config.common.grainRate.numerator / flow_info.config.common.grainRate.denominator);
     
     // Calculate proper frame buffer size based on format
     frame_size = calculate_frame_size(format, width, height);
@@ -176,11 +226,18 @@ bool mxl_source_data::initialize_mxl()
         blog(LOG_ERROR, "MXL Source: Failed to allocate frame buffer");
         return false;
     }
+
+    // Disable audio on video flows
+    obs_source_set_audio_active(source, false);
     
-    // Start capture thread
-    thread_active = true;
-    capture_thread = std::thread(&mxl_source_data::capture_loop, this);
-    
+    return true;
+}
+
+bool mxl_source_data::initialize_audio(std::string& flow_descriptor) 
+{
+    obs_source_set_audio_active(source, true);
+    obs_source_output_video(source, nullptr);
+
     return true;
 }
 
@@ -193,7 +250,7 @@ void mxl_source_data::cleanup_mxl()
             capture_thread.join();
         }
     }
-    
+     
     // Release MXL resources
     if (flow_reader) {
         mxlReleaseFlowReader(mxl_instance, flow_reader);
@@ -206,22 +263,206 @@ void mxl_source_data::cleanup_mxl()
     }
 }
 
-void mxl_source_data::capture_loop()
+static uint64_t compute_read_delay_index(const mxlRational &rate, uint64_t read_delay_ns)
+{
+    if (rate.numerator <= 0 || rate.denominator <= 0) {
+        return 0;
+    }
+    __uint128_t delay = static_cast<__uint128_t>(read_delay_ns) * static_cast<__uint128_t>(rate.numerator);
+    uint64_t denom = static_cast<uint64_t>(rate.denominator) * 1000000000ULL;
+    return static_cast<uint64_t>(delay / denom);
+}
+
+static enum speaker_layout speaker_layout_from_channels(uint32_t channels)
+{
+    switch (channels) {
+    case 1:
+        return SPEAKERS_MONO;
+    case 2:
+        return SPEAKERS_STEREO;
+    case 3:
+        return SPEAKERS_2POINT1;
+    case 4:
+        return SPEAKERS_4POINT0;
+    case 5:
+        return SPEAKERS_4POINT1;
+    case 6:
+        return SPEAKERS_5POINT1;
+    case 8:
+        return SPEAKERS_7POINT1;
+    default:
+        return SPEAKERS_STEREO;
+    }
+}
+
+void mxl_source_data::capture_loop_audio()
+{
+    // Huge thx for mxl-gst tools from Riedel developers
+    blog(LOG_INFO, "MXL Audio Source: Capture thread started %u", sample_amount);
+    
+    mxlRational const& rational_rate = flow_info.config.common.grainRate;
+    sample_rate = rational_rate.numerator / rational_rate.denominator;
+    const uint64_t read_delay_ns = 40'000'000ULL;
+    uint64_t read_delay_samples = compute_read_delay_index(rational_rate, read_delay_ns);
+    read_delay_samples = std::max<uint64_t>(read_delay_samples, sample_amount);
+    uint32_t output_channels = 2;
+
+    mxlStatus status = mxlFlowReaderGetInfo(flow_reader, &flow_info);
+    mxlFlowRuntimeInfo runtime_info = {};
+    if (mxlFlowReaderGetRuntimeInfo(flow_reader, &runtime_info) == MXL_STATUS_OK) {
+        current_grain_index = (runtime_info.headIndex > read_delay_samples)
+            ? (runtime_info.headIndex - read_delay_samples)
+            : runtime_info.headIndex;
+    } else {
+        current_grain_index = mxlGetCurrentIndex(&rational_rate);
+    }
+    blog(LOG_INFO, "MXL Audio Source: Starting from grain index %" PRIu64, current_grain_index);
+
+    uint64_t last_logged_index = 0;
+    while (thread_active) {
+        mxlWrappedMultiBufferSlice payload;
+        status = mxlFlowReaderGetSamples(
+            flow_reader,
+            current_grain_index,
+            sample_amount,
+            mxlGetNsUntilIndex(current_grain_index + sample_amount, &rational_rate),
+            &payload);
+        if (status == MXL_ERR_OUT_OF_RANGE_TOO_EARLY) {
+            // We are too early somehow, keep trying the same index
+            if (current_grain_index != last_logged_index) {
+                mxlFlowReaderGetRuntimeInfo(flow_reader, &runtime_info);
+                blog(LOG_WARNING, "MXL Audio Source: Failed to get samples at index %" PRIu64 ": TOO EARLY. Last published %" PRIu64,
+                    current_grain_index,
+                    runtime_info.headIndex
+                );
+                last_logged_index = current_grain_index;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        else if (status == MXL_ERR_OUT_OF_RANGE_TOO_LATE) {
+            // We are too late, that's too bad. Time travel!
+            if (current_grain_index != last_logged_index) {
+                blog(LOG_WARNING, "MXL Audio Source: Failed to get samples at index %" PRIu64 ": TOO LATE", current_grain_index);
+                last_logged_index = current_grain_index;
+            }
+            if (mxlFlowReaderGetRuntimeInfo(flow_reader, &runtime_info) == MXL_STATUS_OK) {
+                current_grain_index = (runtime_info.headIndex > read_delay_samples)
+                    ? (runtime_info.headIndex - read_delay_samples)
+                    : runtime_info.headIndex;
+            } else {
+                current_grain_index = mxlGetCurrentIndex(&rational_rate);
+            }
+            continue;
+        }
+        else if (status == MXL_ERR_FLOW_INVALID) {
+            blog(LOG_WARNING, "MXL Audio Source: Flow invalid, attempting to reopen reader");
+            mxlReleaseFlowReader(mxl_instance, flow_reader);
+            flow_reader = nullptr;
+            if (mxlCreateFlowReader(mxl_instance, flow_id.c_str(), "", &flow_reader) == MXL_STATUS_OK) {
+                mxlFlowReaderGetInfo(flow_reader, &flow_info);
+                continue;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            continue;
+        }
+        else if (status != MXL_STATUS_OK) {
+            blog(LOG_ERROR, "MXL Audio Source: Unexpected error when reading the grain %" PRIu64 " with status '%d'",
+                current_grain_index,
+                static_cast<int>(status)
+            );
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            continue;
+        }
+
+        struct obs_source_audio audio = {};
+        // Use payload channel count when available, cap to OBS max channels (8)
+        output_channels = static_cast<uint32_t>(std::min<size_t>(payload.count, 8));
+        if (output_channels == 0) {
+            output_channels = 2;
+        }
+        if (output_channels == 7) {
+            output_channels = 8;
+        }
+        const size_t per_channel_bytes = sample_amount * sizeof(float);
+        audio_buffer_size = per_channel_bytes * output_channels;
+
+        audio.frames = sample_amount;
+        audio.speakers = speaker_layout_from_channels(output_channels);
+        audio.format = AUDIO_FORMAT_FLOAT_PLANAR;
+        audio.samples_per_sec = sample_rate;
+        audio.timestamp = mxlIndexToTimestamp(&rational_rate, current_grain_index);
+
+        if (audio_buffer) {
+            bfree(audio_buffer);
+        }
+        audio_buffer = static_cast<uint8_t*>(bmalloc(audio_buffer_size));
+        std::memset(audio_buffer, 0, audio_buffer_size);
+        for (uint32_t ch = 0; ch < output_channels; ++ch) {
+            audio.data[ch] = audio_buffer + (ch * per_channel_bytes);
+        }
+
+        for (uint32_t ch = 0; ch < output_channels; ++ch) {
+            if (ch >= payload.count) {
+                continue;
+            }
+            float *out = reinterpret_cast<float*>(audio_buffer + (ch * per_channel_bytes));
+            size_t out_frames_written = 0;
+
+            for (int frag = 0; frag < 2; ++frag) {
+                const auto frag_ptr = static_cast<const uint8_t*>(payload.base.fragments[frag].pointer);
+                const size_t frag_size = payload.base.fragments[frag].size;
+                if (!frag_ptr || frag_size == 0) {
+                    continue;
+                }
+
+                const float *src = reinterpret_cast<const float*>(frag_ptr + ch * payload.stride);
+                const size_t frag_frames = frag_size / sizeof(float);
+                const size_t remaining = sample_amount > out_frames_written ? (sample_amount - out_frames_written) : 0;
+                const size_t frames_to_copy = std::min(frag_frames, remaining);
+
+                std::memcpy(out + out_frames_written, src, frames_to_copy * sizeof(float));
+                out_frames_written += frames_to_copy;
+                if (out_frames_written >= sample_amount) {
+                    break;
+                }
+            }
+        }
+        obs_source_output_audio(source, &audio);
+
+        current_grain_index += sample_amount;
+        mxlSleepForNs(mxlGetNsUntilIndex(current_grain_index, &rational_rate));
+    }
+    
+    obs_source_output_audio(source, nullptr);
+    blog(LOG_INFO, "MXL Audio Source: Capture thread stopped");
+}
+
+void mxl_source_data::capture_loop_video()
 {
     blog(LOG_INFO, "MXL Source: Capture thread started");
     
     // Get current grain index - start from current head
     mxlStatus status = mxlFlowReaderGetInfo(flow_reader, &flow_info);
+    mxlFlowRuntimeInfo runtime_info = {};
+    const uint64_t read_delay_ns = 40'000'000ULL;
+    const uint64_t read_delay_grains = std::max<uint64_t>(1, compute_read_delay_index(flow_info.config.common.grainRate, read_delay_ns));
     if (status == MXL_STATUS_OK) {
-        current_grain_index = flow_info.discrete.headIndex;
-        blog(LOG_INFO, "MXL Source: Starting from grain index %llu", current_grain_index);
+        if (mxlFlowReaderGetRuntimeInfo(flow_reader, &runtime_info) == MXL_STATUS_OK) {
+            current_grain_index = runtime_info.headIndex > read_delay_grains
+                ? (runtime_info.headIndex - read_delay_grains)
+                : runtime_info.headIndex;
+        } else {
+            current_grain_index = flow_info.runtime.headIndex;
+        }
+        blog(LOG_INFO, "MXL Source: Starting from grain index %" PRIu64, current_grain_index);
     } else {
         blog(LOG_WARNING, "MXL Source: Failed to get initial flow info, starting from 0");
         current_grain_index = 0;
     }
     
     while (thread_active) {
-        GrainInfo grain_info;
+        mxlGrainInfo grain_info;
         uint8_t *payload = nullptr;
         
         // Try to get the next grain with timeout
@@ -230,7 +471,7 @@ void mxl_source_data::capture_loop()
                                       &grain_info, &payload);
         
         if (status == MXL_STATUS_OK && payload) {
-            if (process_grain(grain_info, payload)) {
+            if (process_grain_video(grain_info, payload)) {
                 // Create video frame structure for OBS
                 struct obs_source_frame frame = {};
                 
@@ -257,14 +498,14 @@ void mxl_source_data::capture_loop()
                 static uint64_t frame_count = 0;
                 frame_count++;
                 if (frame_count % 50 == 0) { // Log every 50 frames
-                    blog(LOG_INFO, "MXL Source: Processed frame %llu, grain %llu", 
+                    blog(LOG_INFO, "MXL Source: Processed frame %" PRIu64 ", grain %" PRIu64, 
                          frame_count, current_grain_index);
                 }
                 
                 // Signal OBS that new frame is available
                 obs_source_output_video(source, &frame);
             } else {
-                blog(LOG_WARNING, "MXL Source: Failed to process grain %llu", current_grain_index);
+                blog(LOG_WARNING, "MXL Source: Failed to process grain %" PRIu64, current_grain_index);
             }
             current_grain_index++;
         } else if (status == MXL_ERR_TIMEOUT) {
@@ -272,12 +513,39 @@ void mxl_source_data::capture_loop()
             static int timeout_count = 0;
             timeout_count++;
             if (timeout_count % 100 == 0) { // Log every 100 timeouts
-                blog(LOG_DEBUG, "MXL Source: Timeout waiting for grain %llu (count: %d)", 
+                blog(LOG_DEBUG, "MXL Source: Timeout waiting for grain %" PRIu64 " (count: %d)", 
                      current_grain_index, timeout_count);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else if (status == MXL_ERR_OUT_OF_RANGE_TOO_EARLY) {
+            if (mxlFlowReaderGetRuntimeInfo(flow_reader, &runtime_info) == MXL_STATUS_OK) {
+                blog(LOG_WARNING, "MXL Source: Failed to get grain %" PRIu64 ": TOO EARLY. Last published %" PRIu64,
+                     current_grain_index, runtime_info.headIndex);
+            } else {
+                blog(LOG_WARNING, "MXL Source: Failed to get grain %" PRIu64 ": TOO EARLY", current_grain_index);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else if (status == MXL_ERR_OUT_OF_RANGE_TOO_LATE) {
+            if (mxlFlowReaderGetRuntimeInfo(flow_reader, &runtime_info) == MXL_STATUS_OK) {
+                current_grain_index = runtime_info.headIndex > read_delay_grains
+                    ? (runtime_info.headIndex - read_delay_grains)
+                    : runtime_info.headIndex;
+                blog(LOG_WARNING, "MXL Source: Too late, realigning to %" PRIu64, current_grain_index);
+            } else {
+                current_grain_index = mxlGetCurrentIndex(&flow_info.config.common.grainRate);
+                blog(LOG_WARNING, "MXL Source: Too late, realigning to current index %" PRIu64, current_grain_index);
+            }
+        } else if (status == MXL_ERR_FLOW_INVALID) {
+            blog(LOG_WARNING, "MXL Source: Flow invalid, attempting to reopen reader");
+            mxlReleaseFlowReader(mxl_instance, flow_reader);
+            flow_reader = nullptr;
+            if (mxlCreateFlowReader(mxl_instance, flow_id.c_str(), "", &flow_reader) == MXL_STATUS_OK) {
+                mxlFlowReaderGetInfo(flow_reader, &flow_info);
+                continue;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
         } else {
-            blog(LOG_WARNING, "MXL Source: Failed to get grain %llu (status: %d)", 
+            blog(LOG_WARNING, "MXL Source: Failed to get grain %" PRIu64 " (status: %d)", 
                  current_grain_index, status);
             // Don't increment grain index on error, try the same grain again
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -287,15 +555,15 @@ void mxl_source_data::capture_loop()
     blog(LOG_INFO, "MXL Source: Capture thread stopped");
 }
 
-bool mxl_source_data::process_grain(const GrainInfo &grain_info, uint8_t *payload)
+bool mxl_source_data::process_grain_video(const mxlGrainInfo &grain_info, uint8_t *payload)
 {
-    if (!payload || grain_info.grainSize == 0) {
+    // Check if grain is marked as invalid
+    if (grain_info.flags & MXL_GRAIN_FLAG_INVALID) {
+        blog(LOG_DEBUG, "MXL Source: Received invalid grain, skipping");
         return false;
     }
-    
-    // Check if grain is marked as invalid
-    if (grain_info.flags & GRAIN_FLAG_INVALID) {
-        blog(LOG_DEBUG, "MXL Source: Received invalid grain, skipping");
+
+    if (!payload || grain_info.validSlices != grain_info.totalSlices) {
         return false;
     }
     
@@ -370,7 +638,8 @@ void mxl_source_update(void *data, obs_data_t *settings)
     
     const char *domain = obs_data_get_string(settings, "domain_path");
     const char *flow_id = obs_data_get_string(settings, "flow_id");
-    
+    uint8_t selected_channel = obs_data_get_int(settings, "selected_channel"); 
+    uint32_t sample_amount = obs_data_get_int(settings, "sample_amount");   
     bool needs_restart = false;
     
     if (mxl_data->domain_path != domain) {
@@ -380,6 +649,16 @@ void mxl_source_update(void *data, obs_data_t *settings)
     
     if (mxl_data->flow_id != flow_id) {
         mxl_data->flow_id = flow_id ? flow_id : "";
+        needs_restart = true;
+    }
+
+    if (mxl_data->selected_channel != selected_channel) {
+        mxl_data->selected_channel = selected_channel;
+        needs_restart = true;
+    }
+
+    if (mxl_data->sample_amount != sample_amount) {
+        mxl_data->sample_amount = sample_amount;
         needs_restart = true;
     }
     
@@ -402,7 +681,7 @@ static bool domain_path_changed(obs_properties_t *props, obs_property_t *propert
     
     // Clear existing items
     obs_property_list_clear(flow_list);
-    
+    blog(LOG_INFO, "DOMAIN PATH: %s (%ld)", domain_path, strlen(domain_path));
     if (domain_path && strlen(domain_path) > 0) {
         // Create a temporary mxl_source_data to use the discovery methods
         mxl_source_data temp_data;
@@ -419,6 +698,10 @@ static bool domain_path_changed(obs_properties_t *props, obs_property_t *propert
             
             if (flow.active) {
                 display_name += " [Active]";
+            }
+
+            if (!flow.interlace_mode.empty() && flow.interlace_mode != "progressive") {
+                display_name += " [" + flow.interlace_mode + ": not supported]";
             }
             
             if (!flow.description.empty()) {
@@ -442,28 +725,47 @@ static bool domain_path_changed(obs_properties_t *props, obs_property_t *propert
 static bool refresh_flows_clicked(obs_properties_t *props, obs_property_t *property, void *data)
 {
     UNUSED_PARAMETER(property);
-    UNUSED_PARAMETER(data);
     
     // Get the current settings to access domain path
     obs_property_t *domain_prop = obs_properties_get(props, "domain_path");
-    if (domain_prop) {
-        // Create temporary settings to trigger the callback
-        obs_data_t *temp_settings = obs_data_create();
-        
-        // We need to get the current domain path value somehow
-        // For now, we'll trigger the callback which will handle empty domain gracefully
-        domain_path_changed(props, domain_prop, temp_settings);
-        obs_data_release(temp_settings);
+    struct mxl_source_data *mxl_data = (struct mxl_source_data *)data;
+    if (!mxl_data || !mxl_data->source) {
+        return false;
     }
-    
+    obs_data_t *settings = obs_source_get_settings(mxl_data->source);
+    domain_path_changed(props, domain_prop, settings);
+    return true;
+}
+
+static bool restart_flow_clicked(obs_properties_t *props, obs_property_t *property, void *data)
+{
+    struct mxl_source_data *mxl_data = (struct mxl_source_data *)data;
+    if (!mxl_data || !mxl_data->source) {
+        return false;
+    }
+    obs_data_t *settings = obs_source_get_settings(mxl_data->source);
+    if (mxl_data->domain_path.empty() || mxl_data->flow_id.empty()) {
+        return false;
+    }
+    mxl_data->initialize_mxl();
     return true;
 }
 
 obs_properties_t *mxl_source_get_properties(void *data)
 {
-    UNUSED_PARAMETER(data);
-    
     obs_properties_t *props = obs_properties_create();
+
+    // Why the selected flow is not shown (an interlaced video flow).
+    mxl_source_data *mxl_data = static_cast<mxl_source_data*>(data);
+    std::string status_message;
+    if (mxl_data) {
+        std::lock_guard<std::mutex> lock(mxl_data->status_mutex);
+        status_message = mxl_data->status_message;
+    }
+    if (!status_message.empty()) {
+        obs_property_t *status = obs_properties_add_text(props, "flow_status", status_message.c_str(), OBS_TEXT_INFO);
+        obs_property_text_set_info_type(status, OBS_TEXT_INFO_ERROR);
+    }
     
     // Add version information display
     char version_info[256];
@@ -472,15 +774,12 @@ obs_properties_t *mxl_source_get_properties(void *data)
              MXL_PLUGIN_VERSION, MXL_BUILD_ID);
     obs_properties_add_text(props, "version_info", "Plugin Version", OBS_TEXT_INFO);
     
-    // Audio limitation notice
-    obs_properties_add_text(props, "audio_notice", "Note: Audio flows are not yet implemented", OBS_TEXT_INFO);
-    
     // Domain path input with callback
     obs_property_t *domain_prop = obs_properties_add_text(props, "domain_path", "MXL Domain Path", OBS_TEXT_DEFAULT);
     obs_property_set_modified_callback(domain_prop, domain_path_changed);
     
     // Flow selection dropdown
-    obs_property_t *flow_prop = obs_properties_add_list(props, "flow_id", "Available Video Flows", 
+    obs_property_t *flow_prop = obs_properties_add_list(props, "flow_id", "Available Flows", 
                                                        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
     
     // Add initial placeholder
@@ -488,6 +787,29 @@ obs_properties_t *mxl_source_get_properties(void *data)
     
     // Add refresh button
     obs_properties_add_button(props, "refresh_flows", "Refresh Flow List", refresh_flows_clicked);
+    
+    // For audio flows only. Channel selection
+    obs_properties_add_text(props, "audio_header", "Audio Settings. Output uses all available channels (up to 8)", OBS_TEXT_INFO);
+    obs_property_t *channel_prop = obs_properties_add_list(props, "selected_channel", "Selected channel (unused for multichannel)", 
+                                                    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    for (int i = 0; i < 16; ++i){
+        char channel_name[16];
+        snprintf(channel_name, sizeof(channel_name), "Channel %i", i + 1);
+        obs_property_list_add_int(channel_prop, channel_name, i);
+    }
+
+    // Amount of sample per batch
+    obs_property_t *samples_per_batch = obs_properties_add_int(
+        props,
+        "sample_amount",
+        "Number of audio samples per batch/buffer", 
+        1,
+        4096,
+        1
+    );
+
+    // Add restart button
+    obs_properties_add_button(props, "restart_flow_capture", "Restart flow capture", restart_flow_clicked);
     
     return props;
 }
@@ -503,6 +825,8 @@ void mxl_source_get_defaults(obs_data_t *settings)
     
     obs_data_set_default_string(settings, "domain_path", "/tmp/mxl_domain");
     obs_data_set_default_string(settings, "flow_id", "5fbec3b1-1b0f-417d-9059-8b94a47197ef");
+    obs_data_set_default_int(settings, "selected_channel", 0);
+    obs_data_set_default_int(settings, "sample_amount", 128);
 }
 
 uint32_t mxl_source_get_width(void *data)
@@ -545,10 +869,20 @@ void mxl_source_data::convert_v210_to_rgba(uint8_t *v210_data, size_t v210_size,
     uint32_t *v210_words = (uint32_t*)v210_data;
     uint32_t *rgba_pixels = (uint32_t*)rgba_data;
     
-    // v210 packing: 4 32-bit words contain 6 pixels
-    size_t v210_words_per_line = ((width + 5) / 6) * 4;
+    // v210 packing: 4 32-bit words contain 6 pixels. A line is padded to 48 pixels (128 bytes), as MXL lays it out.
+    size_t v210_words_per_line = ((width + 47) / 48) * 32;
+
+    // Never read past the grain: convert only the whole lines it holds.
+    uint32_t rows = height;
+    if (v210_words_per_line > 0 && v210_size / (v210_words_per_line * 4) < rows) {
+        rows = static_cast<uint32_t>(v210_size / (v210_words_per_line * 4));
+        if (!short_grain_logged.exchange(true)) {
+            blog(LOG_WARNING, "MXL Source: Grain of %zu bytes holds %u of %u lines; converting only those",
+                 v210_size, rows, height);
+        }
+    }
     
-    for (uint32_t line = 0; line < height; line++) {
+    for (uint32_t line = 0; line < rows; line++) {
         uint32_t *line_start = v210_words + (line * v210_words_per_line);
         
         for (uint32_t x = 0; x < width; x += 6) {
@@ -703,6 +1037,8 @@ mxl_flow_info mxl_source_data::get_flow_info_from_descriptor(const std::string &
                 if (!format.empty()) {
                     info.format = format;
                 }
+
+                info.interlace_mode = parser.getString("interlace_mode");
             }
         }
     } catch (const std::exception& e) {

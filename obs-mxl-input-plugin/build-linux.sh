@@ -5,11 +5,14 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
 echo "Setting up Linux build environment for OBS MXL Plugin..."
 
 # Check for required packages
 check_package() {
-    if ! dpkg -l | grep -q "^ii  $1 "; then
+    if ! dpkg -s "$1" > /dev/null 2>&1; then
         echo "Missing package: $1"
         return 1
     fi
@@ -96,13 +99,37 @@ fi
 
 echo "All required packages found!"
 
-# Set environment variables for Linux build
-export CMAKE_PREFIX_PATH="$HOME/mxl-sdk/usr/local:$CMAKE_PREFIX_PATH"
-export PKG_CONFIG_PATH="$HOME/mxl-sdk/usr/local/lib/pkgconfig:$PKG_CONFIG_PATH"
+# Set MXL SDK prefix (can be overridden by env)
+MXL_SDK_PREFIX="${MXL_SDK_PREFIX:-$HOME/mxl-sdk/usr/local}"
 
-# Run the main build script
-echo "Running build script..."
-./build.sh
+# Set environment variables for Linux build
+export CMAKE_PREFIX_PATH="$MXL_SDK_PREFIX:$CMAKE_PREFIX_PATH"
+export PKG_CONFIG_PATH="$MXL_SDK_PREFIX/lib/pkgconfig:$PKG_CONFIG_PATH"
+
+# Clean and create build directory
+echo "Preparing build directory..."
+rm -rf build
+mkdir -p build
+cd build
+
+# Configure with CMake, passing MXL SDK path if found
+echo "Configuring with CMake..."
+CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release"
+if [ -n "$MXL_SDK_PREFIX" ]; then
+    CMAKE_ARGS="$CMAKE_ARGS -DMXL_SDK_PREFIX=$MXL_SDK_PREFIX"
+fi
+
+cmake .. $CMAKE_ARGS
+
+# Build
+echo "Building..."
+cmake --build . --config Release -j$(nproc)
+
+# Install
+echo "Installing..."
+cmake --install . --config Release
+
+cd ..
 
 echo ""
 echo "Linux build complete!"
